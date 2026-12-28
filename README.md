@@ -19,7 +19,7 @@ Maven + Java 8 + Flink 1.17.2 工程，实现 Kafka 乱序日志接入 → 侧�
 | `grafana/` | Grafana 大盘 JSON 与 ClickHouse 数据源配置 |
 | `scripts/` | 部署、TaskManager 宕机模拟、Checkpoint 恢复脚本 |
 | `docs/` | 系统架构设计、容错与状态管理测试方案 |
-| `report/` | 结课报告（Markdown + HTML） |
+| `report/` | 结课报告：`结课报告.docx`（最终版，含运行截图与图表）、`结课报告.md`/`.html`（文字稿）、`screenshots/`（终端与大盘截图） |
 | `tools/local_verify.py` | 本地无集群逻辑验证与预览大盘生成器 |
 | `output/` | 本地验证产出的指标、告警、报表与预览 HTML |
 
