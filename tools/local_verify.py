@@ -277,7 +277,7 @@ def simulate_flink(lines):
 def write_preview_html(metrics, alerts):
     html = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><title>Flink 实时日志监控 · 本地预览大盘</title>
-<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<script src="../tools/echarts.min.js"></script>
 <style>body{margin:0;background:#0b1220;color:#e2e8f0;font-family:system-ui,"Microsoft YaHei",sans-serif}
 header{padding:18px 28px;background:#111c33;border-bottom:1px solid #1e293b}h1{margin:0;font-size:20px}
 p.sub{margin:6px 0 0;color:#94a3b8;font-size:12px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:18px}
@@ -296,14 +296,14 @@ th{color:#94a3b8}</style></head><body>
 </div><script>
 const M=__METRICS_JSON__;
 const t=M.map(m=>new Date(m.window_end).toLocaleTimeString('zh-CN',{hour12:false}));
-const base={tooltip:{trigger:'axis'},grid:{left:55,right:20,top:30,bottom:40},xAxis:{type:'category',data:t,axisLabel:{rotate:30}},legend:{top:0}};
+const base={tooltip:{trigger:'axis'},grid:{left:55,right:20,top:34,bottom:48},xAxis:{type:'category',data:t,axisLabel:{rotate:30,color:'#94a3b8'}},legend:{top:0,textStyle:{color:'#cbd5e1'}}};
 if(typeof echarts!=='undefined'){
- echarts.init(document.getElementById('qps')).setOption({...base,yAxis:{type:'value',name:'QPS'},
+ echarts.init(document.getElementById('qps')).setOption({...base,yAxis:{type:'value',name:'QPS',nameTextStyle:{color:'#94a3b8'},axisLabel:{color:'#94a3b8'},splitLine:{lineStyle:{color:'#1e293b'}}},
   series:[{name:'QPS',type:'line',smooth:true,data:M.map(m=>m.qps),itemStyle:{color:'#38bdf8'},areaStyle:{opacity:.15}}]});
- echarts.init(document.getElementById('rt')).setOption({...base,yAxis:{type:'value',name:'ms'},
+ echarts.init(document.getElementById('rt')).setOption({...base,yAxis:{type:'value',name:'ms',nameTextStyle:{color:'#94a3b8'},axisLabel:{color:'#94a3b8'},splitLine:{lineStyle:{color:'#1e293b'}}},
   series:[{name:'平均RT',type:'line',smooth:true,data:M.map(m=>m.avg_response_time_ms),itemStyle:{color:'#a78bfa'}},
           {name:'最大RT',type:'line',data:M.map(m=>m.max_response_time_ms),itemStyle:{color:'#f472b6'}}]});
- echarts.init(document.getElementById('err')).setOption({...base,yAxis:{type:'value',name:'%'},
+ echarts.init(document.getElementById('err')).setOption({...base,yAxis:{type:'value',name:'%',nameTextStyle:{color:'#94a3b8'},axisLabel:{color:'#94a3b8'},splitLine:{lineStyle:{color:'#1e293b'}}},
   series:[{name:'错误率',type:'line',smooth:true,data:M.map(m=>(m.error_rate*100).toFixed(3)),itemStyle:{color:'#fb7185'},areaStyle:{opacity:.15}}]});
 }
 </script></body></html>"""
