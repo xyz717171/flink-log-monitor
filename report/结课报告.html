@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>结课报告 · Flink 实时日志监控与异常检测系统</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<script src="../output/preview_data.js"></script>
+<style>
+  :root{--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;--blue:#2563eb;--bg:#f8fafc}
+  body{margin:0;background:#fff;color:var(--ink);font-family:"Microsoft YaHei",system-ui,sans-serif;line-height:1.75}
+  .wrap{max-width:980px;margin:0 auto;padding:32px 28px 60px}
+  h1{font-size:26px;border-bottom:3px solid var(--blue);padding-bottom:12px;margin:0 0 8px}
+  h2{font-size:19px;margin:32px 0 12px;padding-left:10px;border-left:4px solid var(--blue)}
+  p,li{font-size:14px}
+  code{background:#f1f5f9;padding:2px 5px;border-radius:4px;font-size:13px;color:#b91c1c}
+  pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.6}
+  table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left}
+  th{background:#eff6ff;color:#1e3a8a}
+  .box{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:14px 18px;margin:14px 0}
+  .meta{color:var(--muted);font-size:13px}
+  .chart{width:100%;height:280px}
+</style>
+</head>
+<body><div class="wrap">
+<h1>基于 Flink 的实时日志监控与异常检测系统</h1>
+<p class="meta">结课报告 ｜ 任务二 ｜ 技术栈：Kafka · Flink 1.17.2 DataStream/CEP · RocksDB Checkpoint · Redis / ClickHouse · Grafana</p>
+
+<h2>一、项目背景与目标</h2>
+<p>微服务架构下线上访问日志海量且实时性要求高，需构建高吞吐实时流处理系统：实时消费服务器日志、计算 QPS 与平均响应时间，并在错误率突增或同一 IP 连续返回 HTTP 500 时秒级告警。系统同时需具备乱序数据处理、脏数据隔离与故障恢复不丢不重的能力。</p>
+
+<h2>二、系统架构设计</h2>
+<div class="box">
+<strong>数据流向：</strong> Java 日志生成器 → Kafka(server-access-log) → Flink 解析清洗 → 侧输出脏数据至 Kafka(server-access-log-dirty)；主流经事件时间 Watermark(5s) 后分两路：① <code>keyBy("global") → 60s/5s 滑动窗口 → Redis + ClickHouse → Grafana</code>；② <code>keyBy(client_ip) → 连续 3 次 500 检测(ValueState+TTL) → 告警落地</code>。
+</div>
+<p>部署采用 Docker Compose：Kafka 3.5（KRaft）、Flink 1.17.2（JobManager + 2×TaskManager，各 4 Slots）、Redis 7、ClickHouse 23.8、Grafana 10.2；JobManager 与 TaskManager 共享 <code>flink-checkpoints</code> 卷，保证 TaskManager 宕机重建后状态可恢复。完整数据流向图与部署拓扑图见 <code>docs/系统架构设计.md</code>。</p>
+
+<h2>三、核心实现解析</h2>
+<h3>3.1 滑动窗口与增量聚合</h3>
+<pre>WatermarkStrategy.&lt;AccessLog&gt;forBoundedOutOfOrderness(Duration.ofSeconds(5))
+    .withIdleness(Duration.ofSeconds(30))
+    .withTimestampAssigner((e, ts) -&gt; e.getEventTime());
+
+timed.keyBy(log -&gt; "global")
+     .window(SlidingEventTimeWindows.of(Time.seconds(60), Time.seconds(5)))
+     .allowedLateness(Time.seconds(10))
+     .sideOutputLateData(LATE_TAG)
+     .aggregate(new WindowMetricsAggregate(), new WindowMetricsWindowFunction());</pre>
+<p><code>AggregateFunction</code> 只维护 5 个累加量（count、sumRt、minRt、maxRt、errorCount），避免窗口缓存全量日志；<code>ProcessWindowFunction</code> 结合窗口元信息计算 <code>QPS = count / 60</code>、<code>avgRt = sumRt / count</code>、<code>errorRate = errorCount / count</code>。</p>
+
+<h3>3.2 侧输出脏数据分离与连续 500 检测</h3>
+<p><code>LogParseFlatMap</code> 继承 <code>ProcessFunction</code>，对 JSON 结构、IP、路径、状态码、响应时间做严格校验，非法行通过 <code>ctx.output(DIRTY_TAG, line)</code> 写入独立 Kafka Topic（事务型 EXACTLY_ONCE Sink）。</p>
+<p><code>Continuous500Detector</code> 使用 4 个 <code>ValueState</code>（连续 500 次数、最后事件时间、首次错误时间、告警已发标记）+ 10 分钟 TTL：非 500 或间隔 &gt;60s 重置计数；连续 3 次 500 且未告警时输出 <code>AlertEvent</code>；乱序旧事件（<code>eventTime &lt; lastEventTime</code>）忽略。另提供 <code>CepAnomalyJob</code> 用 Flink CEP <code>Pattern.begin().next().next().within(30s)</code> 实现等价规则。</p>
+
+<h3>3.3 状态后端与容错</h3>
+<p>选择 <code>EmbeddedRocksDBStateBackend(true)</code>（增量 Checkpoint）：告警状态随 IP 规模增长可能超过 JVM 堆内存，RocksDB 落盘 + 堆外内存避免 Full GC，增量快照降低 10s 高频 Checkpoint 的 I/O；启用 EXACTLY_ONCE、最小暂停 5s、超时 60s、最大并发 1、非对齐 Checkpoint 与外部化保留。Redis HSET、ClickHouse <code>ReplacingMergeTree(window_end)</code> 与事务 KafkaSink 共同实现端到端不丢不重。</p>
+
+<h2>四、验证结果（本地端到端逻辑复刻）</h2>
+<div class="box" id="kpis"></div>
+<div class="chart" id="qps"></div>
+<div class="chart" id="rt"></div>
+<div class="chart" id="err"></div>
+<table>
+<tr><th>验证项</th><th>结果</th><th>说明</th></tr>
+<tr><td>总日志 / 合法 / 脏数据</td><td>9,564 / 9,284 / 280</td><td>脏数据率 2.93%，守恒校验通过</td></tr>
+<tr><td>注入 500 突发 / 触发告警</td><td>189 / 189</td><td>100% 命中，无误报漏报</td></tr>
+<tr><td>滑动窗口 / 允许迟到重算 / 迟到侧输出</td><td>13 / 163 / 16</td><td>三级乱序兜底生效</td></tr>
+<tr><td>增量聚合 vs 暴力重算</td><td>完全一致</td><td>QPS、平均响应时间、最大 RT、错误数逐窗校验</td></tr>
+</table>
+
+<h2>五、难点与解决方案</h2>
+<table>
+<tr><th>难点</th><th>解决方案</th></tr>
+<tr><td>乱序导致连续 500 误判/重复告警</td><td>忽略事件时间小于 lastEventTime 的旧事件；alertSent 状态保证一波故障只告警一次</td></tr>
+<tr><td>空闲 Kafka 分区导致 Watermark 停滞</td><td>withIdleness(30s) 解除全局 Watermark 阻塞</td></tr>
+<tr><td>乱序容忍与输出延迟矛盾</td><td>5s 有界乱序 + 10s allowedLateness + 15s 之外迟到侧输出</td></tr>
+<tr><td>大状态与高频 Checkpoint 开销</td><td>RocksDB 增量 Checkpoint + 状态 TTL 10 分钟 + 非对齐 Checkpoint</td></tr>
+<tr><td>恢复重放导致指标重复</td><td>Redis HSET 幂等、ClickHouse ReplacingMergeTree、KafkaSink 事务型 EXACTLY_ONCE</td></tr>
+<tr><td>本机无集群验证</td><td>local_verify.py 复刻核心逻辑并做独立暴力重算校验与预览大盘</td></tr>
+</table>
+
+<h2>六、容错测试与总结</h2>
+<p>集群容错测试通过 <code>scripts/simulate-taskmanager-failure.sh</code> 强制杀死 TaskManager，JobManager 从共享卷加载最近一次已完成 Checkpoint 的 RocksDB 状态与 Kafka offset 并自动恢复；以 QPS 折线连续性、ClickHouse <code>window_end</code> 单调增长、告警不重复、消费位点恢复为验收标准（详见 <code>docs/容错与状态管理测试方案.md</code>）。</p>
+<p>项目完整实现了 Kafka → Flink → Redis/ClickHouse → Grafana 端到端实时链路，覆盖侧输出清洗、事件时间滑动窗口、连续 500 告警、RocksDB 状态管理与精确一次容错，本地验证 189 次突发全部准确告警且增量聚合精确无误。</p>
+
+<script>
+(function(){
+  const M=window.MONITOR_METRICS||[], A=window.MONITOR_ALERTS||[];
+  document.getElementById('kpis').innerHTML =
+    '合法日志 <b>9,284</b> ｜ 脏数据侧输出 <b>280</b> ｜ 连续 500 告警 <b>'+A.length+'</b> 条 ｜ '+
+    '滑动窗口 <b>'+M.length+'</b> 个 ｜ 增量聚合精确性 <b>通过</b>';
+  if(typeof echarts==='undefined'||M.length===0) return;
+  const t=M.map(m=>new Date(m.window_end).toLocaleTimeString('zh-CN',{hour12:false}));
+  const base={tooltip:{trigger:'axis'},grid:{left:55,right:20,top:30,bottom:40},
+    xAxis:{type:'category',data:t,axisLabel:{rotate:30}},legend:{top:0}};
+  echarts.init(document.getElementById('qps')).setOption({...base,yAxis:{type:'value',name:'QPS'},
+    series:[{name:'QPS',type:'line',smooth:true,data:M.map(m=>m.qps),itemStyle:{color:'#2563eb'},areaStyle:{opacity:.12}}]});
+  echarts.init(document.getElementById('rt')).setOption({...base,yAxis:{type:'value',name:'ms'},
+    series:[{name:'平均RT',type:'line',smooth:true,data:M.map(m=>m.avg_response_time_ms),itemStyle:{color:'#7c3aed'}},
+            {name:'最大RT',type:'line',data:M.map(m=>m.max_response_time_ms),itemStyle:{color:'#db2777'}}]});
+  echarts.init(document.getElementById('err')).setOption({...base,yAxis:{type:'value',name:'%'},
+    series:[{name:'错误率',type:'line',smooth:true,data:M.map(m=>(m.error_rate*100).toFixed(3)),itemStyle:{color:'#dc2626'}}]});
+})();
+</script>
+</div></body>
+</html>

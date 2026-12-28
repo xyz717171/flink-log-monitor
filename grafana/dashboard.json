@@ -1,0 +1,66 @@
+{
+  "uid": "flink-log-monitor",
+  "title": "Flink 实时日志监控与异常检测大盘",
+  "description": "每 5 秒刷新过去 1 分钟 QPS / 平均响应时间 / 错误率，以及连续 500 告警事件",
+  "tags": ["flink", "kafka", "clickhouse", "monitor"],
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "系统 QPS（过去 1 分钟滑动窗口，每 5 秒输出）",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-monitor" },
+      "targets": [{
+        "refId": "A", "rawQuery": true, "format": 0,
+        "query": "SELECT window_end AS time, round(qps, 2) AS qps, request_count FROM monitor.window_metrics WHERE $__timeFilter(window_end) ORDER BY window_end"
+      }],
+      "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "palette-classic" } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "平均 / 最大响应时间（ms）",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-monitor" },
+      "targets": [{
+        "refId": "A", "rawQuery": true, "format": 0,
+        "query": "SELECT window_end AS time, round(avg_response_time_ms, 2) AS avg_rt_ms, max_response_time_ms FROM monitor.window_metrics WHERE $__timeFilter(window_end) ORDER BY window_end"
+      }],
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "5xx 错误率（%）",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-monitor" },
+      "targets": [{
+        "refId": "A", "rawQuery": true, "format": 0,
+        "query": "SELECT window_end AS time, round(error_rate * 100, 3) AS error_rate_pct, error_count FROM monitor.window_metrics WHERE $__timeFilter(window_end) ORDER BY window_end"
+      }],
+      "fieldConfig": { "defaults": { "unit": "percent", "thresholds": { "mode": "absolute", "steps": [
+        {"color": "green", "value": null}, {"color": "orange", "value": 1}, {"color": "red", "value": 5}
+      ] } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "连续 HTTP 500 异常告警事件",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-monitor" },
+      "targets": [{
+        "refId": "A", "rawQuery": true, "format": 1,
+        "query": "SELECT alert_time, client_ip, consecutive_500_count, request_path, rule, message FROM monitor.alert_events WHERE $__timeFilter(alert_time) ORDER BY alert_time DESC LIMIT 100"
+      }],
+      "options": { "showHeader": true, "footer": { "show": false } }
+    }
+  ]
+}
