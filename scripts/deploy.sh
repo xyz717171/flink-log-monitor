@@ -27,6 +27,17 @@ docker exec flink-jobmanager flink run -d \
   /tmp/flink-log-monitor.jar
 
 echo "[5/5] 启动日志生成器（800 条/秒，持续运行）"
-echo "  可另开终端执行：java -cp '${JAR}' com.dsj.logmonitor.generator.AccessLogProducer 800 0"
-echo "  Grafana: http://localhost:3000 (admin/admin)"
-echo "  Flink UI: http://localhost:8081"
+mkdir -p "${BASE_DIR}/logs"
+if command -v java >/dev/null 2>&1; then
+  nohup java -cp "${JAR}" com.dsj.logmonitor.generator.AccessLogProducer 800 0 \
+    > "${BASE_DIR}/logs/producer.log" 2>&1 &
+  echo $! > "${BASE_DIR}/logs/producer.pid"
+  echo "  生成器已后台启动（PID $(cat "${BASE_DIR}/logs/producer.pid")，日志 logs/producer.log）"
+  echo "  停止：kill \$(cat ${BASE_DIR}/logs/producer.pid)"
+else
+  echo "  未检测到 java，请另开终端执行：java -cp '${JAR}' com.dsj.logmonitor.generator.AccessLogProducer 800 0"
+fi
+cat <<INFO
+  Flink UI : http://localhost:8081
+  Grafana  : http://localhost:3000 (admin/admin)，大盘「Flink 实时日志监控与异常检测大盘」已自动加载
+INFO

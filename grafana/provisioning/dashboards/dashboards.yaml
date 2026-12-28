@@ -1,0 +1,15 @@
+# Grafana 告警大盘自动加载配置
+# 位于 /etc/grafana/provisioning/dashboards/，Grafana 启动时扫描 options.path 下的 JSON 并自动创建大盘
+apiVersion: 1
+
+providers:
+  - name: flink-log-monitor
+    orgId: 1
+    folder: 实时日志监控
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

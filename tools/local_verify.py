@@ -8,6 +8,8 @@ Flink 实时日志监控逻辑的本地验证器（任务二）
   - 事件时间 + 有界乱序 Watermark（5s）+ allowedLateness（10s）+ 迟到侧输出
   - 60s 长度 / 5s 步长滑动窗口的 QPS 与平均响应时间增量聚合
   - 同一 IP 连续 3 次 HTTP 500 检测（含状态重置、告警去重、乱序忽略）
+  - Checkpoint 容错仿真：周期性快照 + 模拟进程崩溃 + 从最近 Checkpoint 恢复重放，
+    与无故障基线逐项比对窗口指标与告警，验证「不丢不重」
 
 产出：
   - sample-data/access_logs_sample.jsonl  模拟访问日志样本
@@ -20,6 +22,7 @@ Flink 实时日志监控逻辑的本地验证器（任务二）
 用法：python tools/local_verify.py
 """
 
+import copy
 import json
 import math
 import os
@@ -274,6 +277,168 @@ def simulate_flink(lines):
     }
 
 
+
+class CheckpointedPipeline:
+    """复刻 Flink 有状态算子 + 两阶段提交的 Checkpoint 语义（用于容错仿真）。
+
+    * 状态：Watermark 基准 max_ts、窗口累加器 windows、IP 告警状态 det_state；
+    * 输出：窗口指标在流结束时按状态物化；告警先进入 pending，随 Checkpoint 提交为 committed；
+    * 故障：未提交的 pending 输出回滚、内存状态丢弃，从最近一次 Checkpoint 恢复后重放剩余数据。
+    """
+
+    def __init__(self):
+        self.max_ts = 0
+        self.windows = {}
+        self.det_state = {}
+        self.pending_alerts = []
+        self.committed_alerts = []
+
+    def process(self, log):
+        ts = log["event_time"]
+        self.max_ts = max(self.max_ts, ts)
+        watermark = self.max_ts - MAX_OUT_OF_ORDER_MS
+        for b in window_bounds(ts):
+            w_end = b[1]
+            if watermark >= w_end - 1 + ALLOWED_LATENESS_MS:
+                continue
+            w = self.windows.setdefault(b, {"count": 0, "sum_rt": 0, "error": 0,
+                                            "max_rt": 0, "min_rt": 10**9})
+            w["count"] += 1
+            w["sum_rt"] += log["response_time_ms"]
+            w["max_rt"] = max(w["max_rt"], log["response_time_ms"])
+            w["min_rt"] = min(w["min_rt"], log["response_time_ms"])
+            if log["status_code"] >= 500:
+                w["error"] += 1
+
+        ip = log["client_ip"]
+        st = self.det_state.setdefault(ip, {"count": 0, "last_ts": 0, "first_err": None, "alerted": False})
+        if ts < st["last_ts"]:
+            return
+        st["last_ts"] = ts
+        if log["status_code"] != 500:
+            st["count"] = 0
+            st["first_err"] = None
+            st["alerted"] = False
+            return
+        if st["first_err"] is not None and ts - st["first_err"] > SAME_IP_MAX_GAP_MS:
+            st["count"] = 0
+            st["first_err"] = None
+            st["alerted"] = False
+        if st["count"] == 0:
+            st["first_err"] = ts
+        st["count"] += 1
+        if st["count"] >= THRESHOLD_500 and not st["alerted"]:
+            self.pending_alerts.append({
+                "alert_time": ts,
+                "client_ip": ip,
+                "consecutive_500_count": st["count"],
+                "first_error_time": st["first_err"],
+                "last_error_time": ts,
+                "request_path": log["request_path"],
+                "rule": f"CONSECUTIVE_{THRESHOLD_500}_HTTP_500",
+                "message": f"IP {ip} 连续 {st['count']} 次返回 HTTP 500，路径 {log['request_path']}",
+            })
+            st["alerted"] = True
+
+    def checkpoint(self):
+        """生成 Checkpoint 快照，并提交 pending 输出（对应两阶段提交的 commit）。"""
+        committed = list(self.committed_alerts) + list(self.pending_alerts)
+        snap = {
+            "max_ts": self.max_ts,
+            "windows": copy.deepcopy(self.windows),
+            "det_state": copy.deepcopy(self.det_state),
+            "committed_alerts": committed,
+        }
+        self.committed_alerts = committed
+        self.pending_alerts = []
+        return snap
+
+    @classmethod
+    def restore(cls, snap):
+        p = cls()
+        p.max_ts = snap["max_ts"]
+        p.windows = copy.deepcopy(snap["windows"])
+        p.det_state = copy.deepcopy(snap["det_state"])
+        p.committed_alerts = list(snap["committed_alerts"])
+        return p
+
+    def final_metrics(self):
+        final_watermark = self.max_ts - MAX_OUT_OF_ORDER_MS
+        metrics = []
+        for (start, end), w in sorted(self.windows.items()):
+            if final_watermark < end - 1:
+                continue
+            if w["count"] == 0:
+                continue
+            metrics.append({
+                "window_start": start,
+                "window_end": end,
+                "qps": round(w["count"] / (WINDOW_SIZE_MS / 1000.0), 3),
+                "avg_response_time_ms": round(w["sum_rt"] / w["count"], 3),
+                "max_response_time_ms": w["max_rt"],
+                "min_response_time_ms": w["min_rt"],
+                "request_count": w["count"],
+                "error_count": w["error"],
+                "error_rate": round(w["error"] / w["count"], 5),
+            })
+        return metrics
+
+    def all_alerts(self):
+        return list(self.committed_alerts) + list(self.pending_alerts)
+
+
+def simulate_checkpoint_failover(lines, checkpoint_every=800, crash_position=0.62):
+    """Checkpoint 容错仿真：正常处理到崩溃点 -> 进程被杀 -> 从最近 Checkpoint 恢复重放 -> 比对基线。
+
+    语义说明：Checkpoint 保存算子状态（窗口累加器 + 告警状态）与已提交输出；
+    崩溃时未提交的 pending 告警回滚，内存状态丢失；恢复后从快照偏移量继续消费 Kafka，
+    因此重放段的数据会重新计算状态与输出，最终结果应与无故障基线完全一致（不丢不重）。
+    """
+    clean = []
+    for line in lines:
+        log, reason = parse_access_log(line)
+        if not reason:
+            clean.append(log)
+
+    baseline = simulate_flink(lines)
+    crash_at = max(1, int(len(clean) * crash_position))
+
+    p = CheckpointedPipeline()
+    snap = None
+    snap_offset = 0
+    for idx in range(crash_at):
+        p.process(clean[idx])
+        if (idx + 1) % checkpoint_every == 0:
+            snap = p.checkpoint()
+            snap_offset = idx + 1
+    assert snap is not None, "未产生任何 Checkpoint，无法模拟恢复"
+
+    rolled_back_alerts = len(p.pending_alerts)
+    # 模拟 TaskManager 宕机：丢弃内存中的算子状态与未提交输出，从最近一次 Checkpoint 恢复
+    restored = CheckpointedPipeline.restore(snap)
+    replayed = clean[snap_offset:]
+    for log in replayed:
+        restored.process(log)
+
+    recovered_metrics = restored.final_metrics()
+    recovered_alerts = restored.all_alerts()
+
+    return {
+        "checkpoint_interval_records": checkpoint_every,
+        "total_clean_records": len(clean),
+        "crash_at_record": crash_at,
+        "last_checkpoint_record": snap_offset,
+        "records_rolled_back_and_replayed": crash_at - snap_offset,
+        "records_replayed_after_restore": len(replayed),
+        "pending_alerts_rolled_back": rolled_back_alerts,
+        "window_metrics_identical_to_baseline": recovered_metrics == baseline["metrics"],
+        "alerts_identical_to_baseline": recovered_alerts == baseline["alerts"],
+        "baseline_window_count": len(baseline["metrics"]),
+        "recovered_window_count": len(recovered_metrics),
+        "baseline_alert_count": len(baseline["alerts"]),
+        "recovered_alert_count": len(recovered_alerts),
+    }
+
 def write_preview_html(metrics, alerts):
     html = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><title>Flink 实时日志监控 · 本地预览大盘</title>
@@ -325,6 +490,7 @@ def main():
     base_ts = int(datetime(2026, 12, 28, 10, 0, 0, tzinfo=CST).timestamp() * 1000)
     lines, expected_bursts = generate_logs(rng, base_ts)
     res = simulate_flink(lines)
+    failover = simulate_checkpoint_failover(lines)
 
     with open(os.path.join(SAMPLE, "access_logs_sample.jsonl"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines[:3000]) + "\n")
@@ -353,10 +519,15 @@ def main():
         "late_allowed_recomputations": res["late_allowed"],
         "late_dropped_to_side_output": res["late_dropped"],
         "window_aggregation_exactness": res["exactness_verified"],
+        "checkpoint_failover_simulation": failover,
         "checks": {
             "conservation": res["clean_count"] + len(res["dirty"]) == len(lines),
             "alerts_triggered": len(res["alerts"]) > 0,
             "exactness": res["exactness_verified"],
+            "failover_no_loss_no_duplicate": (
+                failover["window_metrics_identical_to_baseline"]
+                and failover["alerts_identical_to_baseline"]
+            ),
         },
     }
     with open(os.path.join(OUT, "verify_report.json"), "w", encoding="utf-8") as f:

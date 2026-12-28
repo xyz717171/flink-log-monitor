@@ -35,17 +35,20 @@ python tools/local_verify.py
 # 打开 output/grafana_preview.html 查看 QPS / 响应时间 / 错误率与告警
 ```
 
+验证内容除清洗守恒、窗口精确性、189 次突发告警外，还包含 **Checkpoint 容错仿真**：每 800 条做一次快照，
+在 5,756 条处模拟进程崩溃（丢弃内存状态与未提交告警），从最近快照恢复后重放剩余数据，
+最终 13 个窗口指标与 189 条告警与无故障基线完全一致（不丢不重）。
+
 ### 2. Docker Compose 端到端运行
 
 ```bash
 bash scripts/deploy.sh
-# 另开终端启动日志生成器（800 条/秒，持续运行）
-java -cp target/flink-log-monitor-1.0.0-jar-with-dependencies.jar \
-  com.dsj.logmonitor.generator.AccessLogProducer 800 0
+# 脚本会依次：compose 拉起基础设施 → 建 Topic → Maven 打包 → 提交 Flink 作业
+#             → 后台启动日志生成器（PID 记录在 logs/producer.pid，日志 logs/producer.log）
 ```
 
 - Flink WebUI：`http://localhost:8081`
-- Grafana：`http://localhost:3000`（admin/admin），导入 `grafana/dashboard.json`
+- Grafana：`http://localhost:3000`（admin/admin），大盘「Flink 实时日志监控与异常检测大盘」通过 provisioning 自动加载（数据源 ClickHouse-Monitor 亦自动配置）
 
 ### 3. 容错测试
 

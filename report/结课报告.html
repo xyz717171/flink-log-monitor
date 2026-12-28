@@ -67,6 +67,7 @@ timed.keyBy(log -&gt; "global")
 <tr><td>注入 500 突发 / 触发告警</td><td>189 / 189</td><td>100% 命中，无误报漏报</td></tr>
 <tr><td>滑动窗口 / 允许迟到重算 / 迟到侧输出</td><td>13 / 163 / 16</td><td>三级乱序兜底生效</td></tr>
 <tr><td>增量聚合 vs 暴力重算</td><td>完全一致</td><td>QPS、平均响应时间、最大 RT、错误数逐窗校验</td></tr>
+<tr><td>Checkpoint 故障恢复仿真</td><td>13 个窗口 / 189 条告警与基线完全一致</td><td>第 5,756 条崩溃、从 5,600 条快照恢复，回滚重放 156 条、未提交告警 1 条后比对：不丢不重</td></tr>
 </table>
 
 <h2>五、难点与解决方案</h2>
@@ -81,7 +82,7 @@ timed.keyBy(log -&gt; "global")
 </table>
 
 <h2>六、容错测试与总结</h2>
-<p>集群容错测试通过 <code>scripts/simulate-taskmanager-failure.sh</code> 强制杀死 TaskManager，JobManager 从共享卷加载最近一次已完成 Checkpoint 的 RocksDB 状态与 Kafka offset 并自动恢复；以 QPS 折线连续性、ClickHouse <code>window_end</code> 单调增长、告警不重复、消费位点恢复为验收标准（详见 <code>docs/容错与状态管理测试方案.md</code>）。</p>
+<p>本地用两阶段提交模型完成 Checkpoint 故障恢复仿真（第 5,756 条崩溃、从 5,600 条快照恢复，恢复后 13 个窗口与 189 条告警同无故障基线完全一致）；集群环境下的容错测试通过 <code>scripts/simulate-taskmanager-failure.sh</code> 强制杀死 TaskManager，JobManager 从共享卷加载最近一次已完成 Checkpoint 的 RocksDB 状态与 Kafka offset 并自动恢复；以 QPS 折线连续性、ClickHouse <code>window_end</code> 单调增长、告警不重复、消费位点恢复为验收标准（详见 <code>docs/容错与状态管理测试方案.md</code>）。</p>
 <p>项目完整实现了 Kafka → Flink → Redis/ClickHouse → Grafana 端到端实时链路，覆盖侧输出清洗、事件时间滑动窗口、连续 500 告警、RocksDB 状态管理与精确一次容错，本地验证 189 次突发全部准确告警且增量聚合精确无误。</p>
 
 <script>

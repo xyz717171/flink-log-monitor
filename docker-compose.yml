@@ -1,6 +1,7 @@
 version: "3.8"
 # 一键拉起 Kafka + Flink(JobManager/TaskManager) + Redis + ClickHouse + Grafana
 # 使用：docker compose up -d
+name: flink-log-monitor
 
 services:
   kafka:
@@ -28,6 +29,7 @@ services:
   jobmanager:
     image: flink:1.17.2
     container_name: flink-jobmanager
+    restart: unless-stopped
     command: jobmanager
     ports:
       - "8081:8081"
@@ -51,9 +53,12 @@ services:
 
   taskmanager:
     image: flink:1.17.2
-    container_name: flink-taskmanager
+    # 注意：不可同时设置 container_name 与 replicas/scale（Compose 会报名称冲突）
     command: taskmanager
-    scale: 2
+    # 容器异常退出（如被 kill 模拟宕机）后自动拉起，便于观察 Flink 故障恢复
+    restart: unless-stopped
+    deploy:
+      replicas: 2
     environment:
       - |
         FLINK_PROPERTIES=
